@@ -151,7 +151,26 @@ const (
 	// Sandbox has no backing Pod or its Pod has not reached a terminal phase.
 	SandboxReasonNotFinished = "NotFinished"
 
-	// SandboxReasonExpired is a Ready=False and PodScheduled=False reason: the Sandbox reached its shutdownTime.
+	// SandboxConditionPodSpecStale reports whether an existing Pod owned by the
+	// Sandbox was created with an older podTemplate.spec than the current Sandbox
+	// spec. Because podTemplate.spec changes do not mutate a running Pod, this
+	// abnormal-true condition lets consumers tell when the backing Pod lags the
+	// desired spec without reading the Pod. It is absent until drift is first
+	// observed on an owned Pod, and is never removed once set.
+	SandboxConditionPodSpecStale ConditionType = "PodSpecStale"
+	// SandboxReasonPodSpecChanged indicates the PodSpecStale condition is True
+	// because the backing Pod was created with a podTemplate.spec that differs
+	// from the current Sandbox spec.
+	SandboxReasonPodSpecChanged = "PodSpecChanged"
+	// SandboxReasonPodSpecCurrent indicates the PodSpecStale condition is False
+	// because the backing Pod matches the current podTemplate.spec or the Sandbox
+	// has no backing Pod.
+	SandboxReasonPodSpecCurrent = "PodSpecCurrent"
+	// SandboxReasonPodSpecStateUnknown indicates the PodSpecStale condition is
+	// Unknown because reconciling the Pod failed, so its spec hash cannot be read.
+	SandboxReasonPodSpecStateUnknown = "PodSpecStateUnknown"
+
+	// SandboxReasonExpired is a Ready=False, PodScheduled=False, and (when present) PodSpecStale=False reason: the Sandbox reached its shutdownTime.
 	// Teardown of its underlying resources may still be pending (see Lifecycle).
 	SandboxReasonExpired = "SandboxExpired"
 
@@ -177,6 +196,11 @@ const (
 	SandboxPropagatedLabelsAnnotation = "agents.x-k8s.io/propagated-labels"
 	// SandboxPropagatedAnnotationsAnnotation is the annotation used to track the annotations explicitly propagated from sandbox spec to pod.
 	SandboxPropagatedAnnotationsAnnotation = "agents.x-k8s.io/propagated-annotations"
+	// SandboxPodSpecHashAnnotation records the hash of sandbox.Spec.PodTemplate.Spec
+	// stamped by the controller when it creates a backing Pod. Because PodCacheTransform
+	// strips pod.Spec from the informer cache, the controller compares this annotation
+	// against the current podTemplate.spec hash to detect unapplied PodSpec edits.
+	SandboxPodSpecHashAnnotation = "agents.x-k8s.io/pod-spec-hash"
 	// SandboxAdoptableLabel is the label used to authorize a Sandbox to adopt an existing unowned resource.
 	SandboxAdoptableLabel = "agents.x-k8s.io/adoptable"
 	// SandboxWarmPoolLabel is the label used to track the warm pool that owns the Sandbox.

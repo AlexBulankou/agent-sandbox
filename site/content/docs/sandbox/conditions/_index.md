@@ -18,6 +18,7 @@ A `Sandbox` reports its observed state in `status.conditions`. This page maps co
 | Has suspension finished? | `Suspended=True` | `kubectl wait sandbox/<name> --for=condition=Suspended --timeout=2m` |
 | Did the workload exit? | `Finished=True`, reason `PodSucceeded` or `PodFailed` | `kubectl wait sandbox/<name> --for=condition=Finished --timeout=2m`, then `kubectl get sandbox <name> -o jsonpath='{.status.conditions[?(@.type=="Finished")].reason}'` for the reason |
 | Has it expired? | `Ready=False` with reason `SandboxExpired`, visible with the default `shutdownPolicy: Retain`. With `Delete`, the Sandbox is deleted on expiry and `kubectl get` returns `NotFound`. | `kubectl get sandbox <name> -o jsonpath='{.status.conditions[?(@.type=="Ready")].reason}'` |
+| Does the Pod lag `spec.podTemplate.spec`? | `PodSpecStale=True` | `kubectl get sandbox <name> -o jsonpath='{.status.conditions[?(@.type=="PodSpecStale")].status}'` |
 | Is this status current? | the condition's `observedGeneration` equals `metadata.generation` | `kubectl get sandbox <name> -o jsonpath='{.metadata.generation} {.status.conditions[?(@.type=="Ready")].observedGeneration}'` |
 
 ## Reference
@@ -73,4 +74,15 @@ The status, reason and message are copied from the Pod unless an unscheduled Pod
 | `False` | `PodTerminating` | An unscheduled Pod is terminating (`deletionTimestamp` is set). Scheduled Pods keep `True`. |
 | `False` or `Unknown` | `PodSchedulingUnknown` | The Pod has not reported a `PodScheduled` condition yet, the Pod condition is not `True` and has no reason, or the Pod state could not be read. |
 | `False` | `PodAbsent` | The Sandbox has no Pod, for example before the Pod is created, while a failed Pod is replaced, or while the Sandbox is suspended. While the Sandbox is suspended, a Pod with its name that it does not own counts as absent. |
+| `False` | `SandboxExpired` | `spec.shutdownTime` was reached. The controller deletes the Pod and stops updating this condition. |
+
+### PodSpecStale
+
+Reports whether an existing Pod owned by the Sandbox was created with an older `spec.podTemplate.spec` than the current Sandbox spec. Changes to `podTemplate.metadata` (labels and annotations) propagate to a running Pod immediately and do not set this condition; changes to `podTemplate.spec` take effect when the controller next creates the Pod (for example, after the Pod is deleted or the Sandbox is suspended and resumed). It is absent until drift is first observed on an owned Pod, and is never removed once set.
+
+| Status | Reason | Meaning |
+| --- | --- | --- |
+| `True` | `PodSpecChanged` | The Pod was created with an older `podTemplate.spec`; changes take effect when the Pod is next created. |
+| `False` | `PodSpecCurrent` | `PodSpecStale` was set earlier, and the Pod now matches `podTemplate.spec` (after Pod replacement or reverting the edit) or the Sandbox has no Pod. |
+| `Unknown` | `PodSpecStateUnknown` | `PodSpecStale` was set earlier, and reconciling the Pod failed, so its recorded spec hash could not be read. |
 | `False` | `SandboxExpired` | `spec.shutdownTime` was reached. The controller deletes the Pod and stops updating this condition. |

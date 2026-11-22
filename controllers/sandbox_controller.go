@@ -16,6 +16,7 @@ package controllers
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/fnv"
@@ -93,11 +94,13 @@ const (
 //   - spec: the only spec field any controller reads is spec.nodeName
 //     (propagated to Sandbox status), so it is the only field preserved. The
 //     pod spec the controller WRITES is built from the Sandbox's PodTemplate
-//     (reconcilePod's create path), never from the cached pod, and every pod write in this
-//     repo is a metadata-only merge patch diffed against the same transformed
-//     cache object — stripped fields appear on neither side of the diff, so
-//     they can never leak into (or be deleted by) a patch. See
-//     TestPodCacheTransformMergePatchUnaffected.
+//     (reconcilePod's create path), never from the cached pod, and post-create
+//     podTemplate.spec drift is detected from the controller-stamped
+//     SandboxPodSpecHashAnnotation on metadata.annotations (preserved below).
+//     Every pod write in this repo is a metadata-only merge patch diffed
+//     against the same transformed cache object — stripped fields appear on
+//     neither side of the diff, so they can never leak into (or be deleted by)
+//     a patch. See TestPodCacheTransformMergePatchUnaffected.
 //
 // metadata (labels/annotations/ownerRefs) and status are kept in full.
 // Non-pod inputs (e.g. cache.DeletedFinalStateUnknown tombstones) pass
@@ -637,6 +640,10 @@ func (r *SandboxReconciler) computeConditions(sandbox *sandboxv1beta1.Sandbox, e
 
 	conditions = append(conditions, r.computePodScheduledCondition(sandbox, pod, podErr))
 
+	if podSpecStale := r.computePodSpecStaleCondition(sandbox, pod, podErr); podSpecStale != nil {
+		conditions = append(conditions, *podSpecStale)
+	}
+
 	conditions = append(conditions, r.computeReadyCondition(sandbox, err, svc, pod))
 
 	return conditions
@@ -958,6 +965,48 @@ func (r *SandboxReconciler) computeFinishedCondition(sandbox *sandboxv1beta1.San
 	return condition
 }
 
+func (r *SandboxReconciler) computePodSpecStaleCondition(sandbox *sandboxv1beta1.Sandbox, pod *corev1.Pod, podErr error) *metav1.Condition {
+	existing := meta.FindStatusCondition(sandbox.Status.Conditions, string(sandboxv1beta1.SandboxConditionPodSpecStale))
+
+	if pod == nil && podErr != nil {
+		if existing == nil {
+			return nil
+		}
+		return &metav1.Condition{
+			Type:               string(sandboxv1beta1.SandboxConditionPodSpecStale),
+			Status:             metav1.ConditionUnknown,
+			ObservedGeneration: sandbox.Generation,
+			Reason:             sandboxv1beta1.SandboxReasonPodSpecStateUnknown,
+			Message:            "Pod state is unknown. Pod spec staleness cannot be determined",
+		}
+	}
+
+	condition := &metav1.Condition{
+		Type:               string(sandboxv1beta1.SandboxConditionPodSpecStale),
+		Status:             metav1.ConditionFalse,
+		ObservedGeneration: sandbox.Generation,
+		Reason:             sandboxv1beta1.SandboxReasonPodSpecCurrent,
+		Message:            "Sandbox has no backing Pod",
+	}
+
+	if isOwnedBySandbox(pod, sandbox) {
+		condition.Message = "Pod matches the current podTemplate.spec"
+		if podHash := pod.Annotations[sandboxv1beta1.SandboxPodSpecHashAnnotation]; podHash != "" {
+			if currentHash, err := podTemplateSpecHash(&sandbox.Spec.PodTemplate.Spec); err == nil && podHash != currentHash {
+				condition.Status = metav1.ConditionTrue
+				condition.Reason = sandboxv1beta1.SandboxReasonPodSpecChanged
+				condition.Message = "Pod was created with an older podTemplate.spec; changes take effect when the Pod is next created"
+			}
+		}
+	}
+
+	if existing == nil && condition.Status != metav1.ConditionTrue {
+		return nil
+	}
+
+	return condition
+}
+
 // podIPsFromStatus converts the K8s PodIP slice to a plain string slice.
 func podIPsFromStatus(podIPs []corev1.PodIP) []string {
 	if len(podIPs) == 0 {
@@ -1020,11 +1069,27 @@ func (r *SandboxReconciler) updateStatus(ctx context.Context, oldStatus *sandbox
 	// Events and lifecycle metrics are only emitted once the new status is persisted, so a failed patch does not
 	// produce a misleading event or metric observation, and a no-op reconcile does not re-emit one.
 	r.recordReadyTransitionEvent(sandbox, oldStatus)
+	r.recordPodSpecDriftEvent(sandbox, oldStatus)
 	r.recordLifecycleMetrics(ctx, oldStatus, sandbox)
 	r.recordSandboxCreationMetrics(ctx, sandbox, oldStatus)
 
 	// Surface error
 	return nil
+}
+
+func (r *SandboxReconciler) recordPodSpecDriftEvent(sandbox *sandboxv1beta1.Sandbox, oldStatus *sandboxv1beta1.SandboxStatus) {
+	if r.Recorder == nil {
+		return
+	}
+	oldStale := meta.FindStatusCondition(oldStatus.Conditions, string(sandboxv1beta1.SandboxConditionPodSpecStale))
+	newStale := meta.FindStatusCondition(sandbox.Status.Conditions, string(sandboxv1beta1.SandboxConditionPodSpecStale))
+	if newStale == nil || newStale.Status != metav1.ConditionTrue {
+		return
+	}
+	if oldStale != nil && oldStale.Status == newStale.Status && oldStale.Reason == newStale.Reason {
+		return
+	}
+	r.Recorder.Eventf(sandbox, nil, corev1.EventTypeWarning, sandboxv1beta1.SandboxReasonPodSpecChanged, "Reconciling", "%s", newStale.Message)
 }
 
 // sandboxCreationMetricsPredicate maintains eligibility before enqueueing a
@@ -1451,17 +1516,30 @@ func isSystemAnnotation(key string) bool {
 }
 
 // isControllerManagedPodAnnotation reports whether a system-reserved annotation is one
-// the core controller itself sets on a Pod during metadata reconciliation, and
-// therefore must not be scrubbed during cleanup of previously-propagated annotations.
+// the core controller itself sets on a Pod, and therefore must not be scrubbed
+// during cleanup of previously-propagated annotations.
 func isControllerManagedPodAnnotation(key string) bool {
 	switch key {
 	case sandboxv1beta1.SandboxPropagatedLabelsAnnotation,
 		sandboxv1beta1.SandboxPropagatedAnnotationsAnnotation,
+		sandboxv1beta1.SandboxPodSpecHashAnnotation,
 		extensionsv1beta1.SandboxClaimNameAnnotation:
 		return true
 	default:
 		return false
 	}
+}
+
+// podTemplateSpecHash returns a deterministic hash of a Sandbox's PodTemplate.Spec.
+// Stamping this hash on created Pods lets computePodSpecStaleCondition detect
+// post-create podTemplate.spec edits even though PodCacheTransform strips pod.Spec
+// from the informer cache.
+func podTemplateSpecHash(spec *corev1.PodSpec) (string, error) {
+	specJSON, err := json.Marshal(spec)
+	if err != nil {
+		return "", fmt.Errorf("failed to marshal podTemplate.spec for hashing: %w", err)
+	}
+	return NameHash(string(specJSON)), nil
 }
 
 func servicePortsForSandbox(sandbox *sandboxv1beta1.Sandbox) []corev1.ServicePort {
@@ -2070,8 +2148,10 @@ func (r *SandboxReconciler) reconcilePod(ctx context.Context, sandbox *sandboxv1
 			}
 		}
 
-		// TODO - Do we enforce (change) spec if a pod exists ?
-		// r.Patch(ctx, pod, client.Apply, client.ForceOwnership, client.FieldOwner("sandbox-controller"))
+		// PodTemplate.Spec changes do not mutate a running Pod (see
+		// SandboxBlueprint.PodTemplate); computePodSpecStaleCondition surfaces
+		// unapplied PodSpec edits via SandboxConditionPodSpecStale until the Pod
+		// is next created.
 		return pod, resetRequeue, nil
 	}
 
@@ -2139,6 +2219,11 @@ func (r *SandboxReconciler) reconcilePod(ctx context.Context, sandbox *sandboxv1
 	if len(managedAnnotationKeys) > 0 {
 		annotations[sandboxv1beta1.SandboxPropagatedAnnotationsAnnotation] = strings.Join(managedAnnotationKeys, ",")
 	}
+	specHash, err := podTemplateSpecHash(&sandbox.Spec.PodTemplate.Spec)
+	if err != nil {
+		return nil, 0, err
+	}
+	annotations[sandboxv1beta1.SandboxPodSpecHashAnnotation] = specHash
 
 	mutatedSpec := sandbox.Spec.PodTemplate.Spec.DeepCopy()
 
@@ -2561,8 +2646,8 @@ func setSandboxExpiredCondition(sandbox *sandboxv1beta1.Sandbox) {
 		Message:            "Sandbox has expired",
 	})
 	// Expiry tears down the backing pod and skips reconcileChildResources
-	// (where PodScheduled is normally maintained), so report the final state
-	// here or the condition would keep its stale pre-expiry contents.
+	// (where PodScheduled and PodSpecStale are normally maintained), so report
+	// the final state here or the conditions would keep stale pre-expiry contents.
 	meta.SetStatusCondition(&sandbox.Status.Conditions, metav1.Condition{
 		Type:               string(sandboxv1beta1.SandboxConditionPodScheduled),
 		Status:             metav1.ConditionFalse,
@@ -2570,6 +2655,15 @@ func setSandboxExpiredCondition(sandbox *sandboxv1beta1.Sandbox) {
 		Reason:             sandboxv1beta1.SandboxReasonExpired,
 		Message:            "Sandbox has expired",
 	})
+	if meta.FindStatusCondition(sandbox.Status.Conditions, string(sandboxv1beta1.SandboxConditionPodSpecStale)) != nil {
+		meta.SetStatusCondition(&sandbox.Status.Conditions, metav1.Condition{
+			Type:               string(sandboxv1beta1.SandboxConditionPodSpecStale),
+			Status:             metav1.ConditionFalse,
+			ObservedGeneration: sandbox.Generation,
+			Reason:             sandboxv1beta1.SandboxReasonExpired,
+			Message:            "Sandbox has expired",
+		})
+	}
 	// Finished, by contrast, is deliberately preserved across expiry.
 }
 

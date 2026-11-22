@@ -1951,6 +1951,141 @@ func TestComputeConditions(t *testing.T) {
 				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "PodTerminating", Message: "Pod is terminating"},
 			},
 		},
+		{
+			name:    "28. Owned Pod with matching pod-spec-hash annotation omits PodSpecStale",
+			sandbox: sbWithMode(sandboxv1beta1.SandboxOperatingModeRunning),
+			pod: ownedPod(&corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Annotations: map[string]string{
+						sandboxv1beta1.SandboxPodSpecHashAnnotation: mustPodTemplateSpecHash(t, &corev1.PodSpec{}),
+					},
+				},
+				Status: corev1.PodStatus{
+					Phase:  corev1.PodRunning,
+					PodIPs: []corev1.PodIP{{IP: "10.244.0.1"}},
+					Conditions: []corev1.PodCondition{
+						{Type: corev1.PodScheduled, Status: corev1.ConditionTrue},
+						{Type: corev1.PodReady, Status: corev1.ConditionTrue},
+					},
+				},
+			}),
+			expectedConditions: []metav1.Condition{
+				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
+				{Type: "PodScheduled", Status: "True", ObservedGeneration: gen, Reason: "PodScheduled"},
+				{Type: "Ready", Status: "True", ObservedGeneration: gen, Reason: "DependenciesReady", Message: "Pod is Ready"},
+			},
+		},
+		{
+			name: "29. Owned Pod with mismatched pod-spec-hash annotation sets PodSpecStale=True",
+			sandbox: func() *sandboxv1beta1.Sandbox {
+				sb := sbWithMode(sandboxv1beta1.SandboxOperatingModeRunning)
+				sb.Spec.PodTemplate.Spec = corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "v2"}}}
+				return sb
+			}(),
+			pod: ownedPod(&corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Annotations: map[string]string{
+						sandboxv1beta1.SandboxPodSpecHashAnnotation: mustPodTemplateSpecHash(t, &corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "v1"}}}),
+					},
+				},
+				Status: corev1.PodStatus{
+					Phase:  corev1.PodRunning,
+					PodIPs: []corev1.PodIP{{IP: "10.244.0.1"}},
+					Conditions: []corev1.PodCondition{
+						{Type: corev1.PodScheduled, Status: corev1.ConditionTrue},
+						{Type: corev1.PodReady, Status: corev1.ConditionTrue},
+					},
+				},
+			}),
+			expectedConditions: []metav1.Condition{
+				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
+				{Type: "PodScheduled", Status: "True", ObservedGeneration: gen, Reason: "PodScheduled"},
+				{Type: "PodSpecStale", Status: "True", ObservedGeneration: gen, Reason: "PodSpecChanged", Message: "Pod was created with an older podTemplate.spec; changes take effect when the Pod is next created"},
+				{Type: "Ready", Status: "True", ObservedGeneration: gen, Reason: "DependenciesReady", Message: "Pod is Ready"},
+			},
+		},
+		{
+			name: "30. Existing PodSpecStale transitions to False when Pod matches current spec",
+			sandbox: func() *sandboxv1beta1.Sandbox {
+				sb := sbWithMode(sandboxv1beta1.SandboxOperatingModeRunning)
+				sb.Status.Conditions = []metav1.Condition{{Type: "PodSpecStale", Status: "True", Reason: "PodSpecChanged"}}
+				return sb
+			}(),
+			pod: ownedPod(&corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Annotations: map[string]string{
+						sandboxv1beta1.SandboxPodSpecHashAnnotation: mustPodTemplateSpecHash(t, &corev1.PodSpec{}),
+					},
+				},
+				Status: corev1.PodStatus{
+					Phase:  corev1.PodRunning,
+					PodIPs: []corev1.PodIP{{IP: "10.244.0.1"}},
+					Conditions: []corev1.PodCondition{
+						{Type: corev1.PodScheduled, Status: corev1.ConditionTrue},
+						{Type: corev1.PodReady, Status: corev1.ConditionTrue},
+					},
+				},
+			}),
+			expectedConditions: []metav1.Condition{
+				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
+				{Type: "PodScheduled", Status: "True", ObservedGeneration: gen, Reason: "PodScheduled"},
+				{Type: "PodSpecStale", Status: "False", ObservedGeneration: gen, Reason: "PodSpecCurrent", Message: "Pod matches the current podTemplate.spec"},
+				{Type: "Ready", Status: "True", ObservedGeneration: gen, Reason: "DependenciesReady", Message: "Pod is Ready"},
+			},
+		},
+		{
+			name: "31. Existing PodSpecStale transitions to False when Pod is absent",
+			sandbox: func() *sandboxv1beta1.Sandbox {
+				sb := sbWithMode(sandboxv1beta1.SandboxOperatingModeSuspended)
+				sb.Status.Conditions = []metav1.Condition{{Type: "PodSpecStale", Status: "True", Reason: "PodSpecChanged"}}
+				return sb
+			}(),
+			pod: nil,
+			expectedConditions: []metav1.Condition{
+				{Type: "Suspended", Status: "True", ObservedGeneration: gen, Reason: "PodTerminated", Message: "Pod has been terminated. Sandbox is suspended"},
+				{Type: "PodScheduled", Status: "False", ObservedGeneration: gen, Reason: "PodAbsent", Message: "Sandbox has no backing Pod"},
+				{Type: "PodSpecStale", Status: "False", ObservedGeneration: gen, Reason: "PodSpecCurrent", Message: "Sandbox has no backing Pod"},
+				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "SandboxSuspended", Message: "Sandbox is suspended"},
+			},
+		},
+		{
+			name: "32. Existing PodSpecStale transitions to Unknown when Pod lookup fails",
+			sandbox: func() *sandboxv1beta1.Sandbox {
+				sb := sbWithMode(sandboxv1beta1.SandboxOperatingModeRunning)
+				sb.Status.Conditions = []metav1.Condition{{Type: "PodSpecStale", Status: "True", Reason: "PodSpecChanged"}}
+				return sb
+			}(),
+			pod:    nil,
+			podErr: errors.New("pod list failed"),
+			err:    errors.New("pod list failed"),
+			expectedConditions: []metav1.Condition{
+				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
+				{Type: "PodScheduled", Status: "Unknown", ObservedGeneration: gen, Reason: "PodSchedulingUnknown", Message: "Pod state is unknown. Pod scheduling cannot be determined"},
+				{Type: "PodSpecStale", Status: "Unknown", ObservedGeneration: gen, Reason: "PodSpecStateUnknown", Message: "Pod state is unknown. Pod spec staleness cannot be determined"},
+				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "ReconcilerError", Message: "Error seen: pod list failed"},
+			},
+		},
+		{
+			name: "33. Foreign Pod with mismatched pod-spec-hash annotation does not drive PodSpecStale",
+			sandbox: func() *sandboxv1beta1.Sandbox {
+				sb := sbWithMode(sandboxv1beta1.SandboxOperatingModeRunning)
+				sb.Spec.PodTemplate.Spec = corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "v2"}}}
+				return sb
+			}(),
+			pod: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Annotations: map[string]string{
+						sandboxv1beta1.SandboxPodSpecHashAnnotation: "different-hash",
+					},
+				},
+				Status: corev1.PodStatus{Phase: corev1.PodPending},
+			},
+			expectedConditions: []metav1.Condition{
+				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
+				{Type: "PodScheduled", Status: "False", ObservedGeneration: gen, Reason: "PodAbsent", Message: "Sandbox has no backing Pod"},
+				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "DependenciesNotReady", Message: "Pod exists with phase: Pending"},
+			},
+		},
 	}
 
 	for _, tc := range testCases {
@@ -2075,6 +2210,9 @@ func TestReconcile(t *testing.T) {
 	sandboxName := "sandbox-name"
 	sandboxNs := "sandbox-ns"
 	nameHash := NameHash(sandboxName)
+	wantSpecHash := mustPodTemplateSpecHash(t, &corev1.PodSpec{
+		Containers: []corev1.Container{{Name: "test-container"}},
+	})
 	testCases := []struct {
 		name                 string
 		initialObjs          []runtime.Object
@@ -2138,6 +2276,9 @@ func TestReconcile(t *testing.T) {
 						Labels: map[string]string{
 							sandboxv1beta1.SandboxUIDLabel:      string(sandboxUID),
 							sandboxv1beta1.SandboxNameHashLabel: nameHash,
+						},
+						Annotations: map[string]string{
+							sandboxv1beta1.SandboxPodSpecHashAnnotation: wantSpecHash,
 						},
 						OwnerReferences: []metav1.OwnerReference{sandboxControllerRef(sandboxName)},
 					},
@@ -2204,6 +2345,9 @@ func TestReconcile(t *testing.T) {
 						Labels: map[string]string{
 							sandboxv1beta1.SandboxUIDLabel:      string(sandboxUID),
 							sandboxv1beta1.SandboxNameHashLabel: nameHash,
+						},
+						Annotations: map[string]string{
+							sandboxv1beta1.SandboxPodSpecHashAnnotation: wantSpecHash,
 						},
 						OwnerReferences: []metav1.OwnerReference{sandboxControllerRef(sandboxName)},
 					},
@@ -2316,9 +2460,10 @@ func TestReconcile(t *testing.T) {
 							"custom-label":                      "label-val",
 						},
 						Annotations: map[string]string{
-							"custom-annotation":                      "anno-val",
-							"agents.x-k8s.io/propagated-labels":      "custom-label",
-							"agents.x-k8s.io/propagated-annotations": "custom-annotation",
+							"custom-annotation":                          "anno-val",
+							"agents.x-k8s.io/propagated-labels":          "custom-label",
+							"agents.x-k8s.io/propagated-annotations":     "custom-annotation",
+							sandboxv1beta1.SandboxPodSpecHashAnnotation: wantSpecHash,
 						},
 						OwnerReferences: []metav1.OwnerReference{sandboxControllerRef(sandboxName)},
 					},
@@ -3101,6 +3246,7 @@ func TestReconcilePod(t *testing.T) {
 		}}, OperatingMode: sandboxv1beta1.SandboxOperatingModeRunning,
 		},
 	}
+	wantSpecHash := mustPodTemplateSpecHash(t, &sandboxObj.Spec.PodTemplate.Spec)
 	testCases := []struct {
 		name                   string
 		initialObjs            []runtime.Object
@@ -3275,9 +3421,10 @@ func TestReconcilePod(t *testing.T) {
 						"custom-label":                      "label-val",
 					},
 					Annotations: map[string]string{
-						"custom-annotation":                      "anno-val",
-						"agents.x-k8s.io/propagated-labels":      "custom-label",
-						"agents.x-k8s.io/propagated-annotations": "custom-annotation",
+						"custom-annotation":                          "anno-val",
+						"agents.x-k8s.io/propagated-labels":          "custom-label",
+						"agents.x-k8s.io/propagated-annotations":     "custom-annotation",
+						sandboxv1beta1.SandboxPodSpecHashAnnotation: wantSpecHash,
 					},
 					OwnerReferences: []metav1.OwnerReference{sandboxControllerRef(sandboxName)},
 				},
@@ -3314,9 +3461,10 @@ func TestReconcilePod(t *testing.T) {
 							"custom-label": "label-val",
 						},
 						Annotations: map[string]string{
-							"agents.x-k8s.io/pod-name":       "malicious-pod-name",
-							asmetrics.TraceContextAnnotation: "spoofed-trace",
-							"custom-annotation":              "anno-val",
+							"agents.x-k8s.io/pod-name":                   "malicious-pod-name",
+							sandboxv1beta1.SandboxPodSpecHashAnnotation: "spoofed-spec-hash",
+							asmetrics.TraceContextAnnotation:             "spoofed-trace",
+							"custom-annotation":                          "anno-val",
 						},
 					},
 				}}, OperatingMode: sandboxv1beta1.SandboxOperatingModeRunning,
@@ -3334,9 +3482,10 @@ func TestReconcilePod(t *testing.T) {
 						"custom-label":                      "label-val",
 					},
 					Annotations: map[string]string{
-						"custom-annotation":                      "anno-val",
-						"agents.x-k8s.io/propagated-labels":      "custom-label",
-						"agents.x-k8s.io/propagated-annotations": "custom-annotation",
+						"custom-annotation":                          "anno-val",
+						"agents.x-k8s.io/propagated-labels":          "custom-label",
+						"agents.x-k8s.io/propagated-annotations":     "custom-annotation",
+						sandboxv1beta1.SandboxPodSpecHashAnnotation: wantSpecHash,
 					},
 					OwnerReferences: []metav1.OwnerReference{sandboxControllerRef(sandboxName)},
 				},
@@ -3362,10 +3511,11 @@ func TestReconcilePod(t *testing.T) {
 						Annotations: map[string]string{
 							"custom-annotation": "anno-val",
 							// Older controller recorded system keys in the propagated lists.
-							"agents.x-k8s.io/propagated-labels":      "custom-label,agents.x-k8s.io/evil",
-							"agents.x-k8s.io/propagated-annotations": "custom-annotation,agents.x-k8s.io/pod-name,opentelemetry.io/trace-context",
-							"agents.x-k8s.io/pod-name":               "leftover",
-							asmetrics.TraceContextAnnotation:         "spoofed-trace",
+							"agents.x-k8s.io/propagated-labels":          "custom-label,agents.x-k8s.io/evil",
+							"agents.x-k8s.io/propagated-annotations":     "custom-annotation,agents.x-k8s.io/pod-name,agents.x-k8s.io/pod-spec-hash,opentelemetry.io/trace-context",
+							"agents.x-k8s.io/pod-name":                   "leftover",
+							sandboxv1beta1.SandboxPodSpecHashAnnotation: wantSpecHash,
+							asmetrics.TraceContextAnnotation:             "spoofed-trace",
 						},
 						OwnerReferences: []metav1.OwnerReference{sandboxControllerRef(sandboxName)},
 					},
@@ -3386,9 +3536,10 @@ func TestReconcilePod(t *testing.T) {
 						"custom-label":                      "label-val",
 					},
 					Annotations: map[string]string{
-						"custom-annotation":                      "anno-val",
-						"agents.x-k8s.io/propagated-labels":      "custom-label",
-						"agents.x-k8s.io/propagated-annotations": "custom-annotation",
+						"custom-annotation":                          "anno-val",
+						"agents.x-k8s.io/propagated-labels":          "custom-label",
+						"agents.x-k8s.io/propagated-annotations":     "custom-annotation",
+						sandboxv1beta1.SandboxPodSpecHashAnnotation: wantSpecHash,
 					},
 					OwnerReferences: []metav1.OwnerReference{sandboxControllerRef(sandboxName)},
 				},
@@ -3425,7 +3576,8 @@ func TestReconcilePod(t *testing.T) {
 						"custom-label":                      "label-val",
 					},
 					Annotations: map[string]string{
-						"agents.x-k8s.io/propagated-labels": "custom-label",
+						"agents.x-k8s.io/propagated-labels":          "custom-label",
+						sandboxv1beta1.SandboxPodSpecHashAnnotation: wantSpecHash,
 					},
 					OwnerReferences: []metav1.OwnerReference{sandboxControllerRef(sandboxName)},
 				},
@@ -3462,7 +3614,8 @@ func TestReconcilePod(t *testing.T) {
 						"custom-label":                      "label-val",
 					},
 					Annotations: map[string]string{
-						"agents.x-k8s.io/propagated-labels": "custom-label",
+						"agents.x-k8s.io/propagated-labels":          "custom-label",
+						sandboxv1beta1.SandboxPodSpecHashAnnotation: wantSpecHash,
 					},
 					OwnerReferences: []metav1.OwnerReference{sandboxControllerRef(sandboxName)},
 				},
@@ -3497,7 +3650,8 @@ func TestReconcilePod(t *testing.T) {
 						"custom-label":                      "label-val",
 					},
 					Annotations: map[string]string{
-						"agents.x-k8s.io/propagated-labels": "custom-label",
+						"agents.x-k8s.io/propagated-labels":          "custom-label",
+						sandboxv1beta1.SandboxPodSpecHashAnnotation: wantSpecHash,
 					},
 					OwnerReferences: []metav1.OwnerReference{sandboxControllerRef(sandboxName)},
 				},
@@ -3542,7 +3696,8 @@ func TestReconcilePod(t *testing.T) {
 						"custom-label":                      "label-val",
 					},
 					Annotations: map[string]string{
-						"agents.x-k8s.io/propagated-labels": "custom-label",
+						"agents.x-k8s.io/propagated-labels":          "custom-label",
+						sandboxv1beta1.SandboxPodSpecHashAnnotation: wantSpecHash,
 					},
 					OwnerReferences: []metav1.OwnerReference{sandboxControllerRef(sandboxName)},
 				},
@@ -3713,6 +3868,7 @@ func TestReconcilePod(t *testing.T) {
 					Annotations: map[string]string{
 						"agents.x-k8s.io/propagated-labels":          "custom-label",
 						extensionsv1beta1.SandboxClaimNameAnnotation: "my-claim",
+						sandboxv1beta1.SandboxPodSpecHashAnnotation:  wantSpecHash,
 					},
 					OwnerReferences: []metav1.OwnerReference{sandboxControllerRef(sandboxName)},
 				},
@@ -3824,6 +3980,7 @@ func TestReconcilePod(t *testing.T) {
 					Annotations: map[string]string{
 						"agents.x-k8s.io/propagated-labels":          "custom-label",
 						extensionsv1beta1.SandboxClaimNameAnnotation: "my-claim",
+						sandboxv1beta1.SandboxPodSpecHashAnnotation:  wantSpecHash,
 					},
 					OwnerReferences: []metav1.OwnerReference{sandboxControllerRef(sandboxName)},
 				},
@@ -3936,7 +4093,8 @@ func TestReconcilePod(t *testing.T) {
 						sandboxv1beta1.SandboxTemplateRefHashLabel: "da1fd924",
 					},
 					Annotations: map[string]string{
-						"agents.x-k8s.io/propagated-labels": "custom-label",
+						"agents.x-k8s.io/propagated-labels":          "custom-label",
+						sandboxv1beta1.SandboxPodSpecHashAnnotation: wantSpecHash,
 					},
 					OwnerReferences: []metav1.OwnerReference{sandboxControllerRef(sandboxName)},
 				},
@@ -4100,6 +4258,7 @@ func TestReconcilePod(t *testing.T) {
 						"custom-annotation":                          "anno-val",
 						"agents.x-k8s.io/propagated-annotations":     "custom-annotation",
 						extensionsv1beta1.SandboxClaimNameAnnotation: longClaimName,
+						sandboxv1beta1.SandboxPodSpecHashAnnotation:  wantSpecHash,
 					},
 					OwnerReferences: []metav1.OwnerReference{sandboxControllerRef(sandboxName)},
 				},
@@ -4704,9 +4863,10 @@ func TestReconcilePod(t *testing.T) {
 						sandboxv1beta1.CreatedByLabel:       "go-client",
 					},
 					Annotations: map[string]string{
-						"custom-annotation":                      "anno-val",
-						"agents.x-k8s.io/propagated-labels":      "custom-label",
-						"agents.x-k8s.io/propagated-annotations": "custom-annotation",
+						"custom-annotation":                          "anno-val",
+						"agents.x-k8s.io/propagated-labels":          "custom-label",
+						"agents.x-k8s.io/propagated-annotations":     "custom-annotation",
+						sandboxv1beta1.SandboxPodSpecHashAnnotation: wantSpecHash,
 					},
 					OwnerReferences: []metav1.OwnerReference{sandboxControllerRef(sandboxName)},
 				},
@@ -4737,9 +4897,10 @@ func TestReconcilePod(t *testing.T) {
 						sandboxv1beta1.CreatedByLabel:       "unknown",
 					},
 					Annotations: map[string]string{
-						"custom-annotation":                      "anno-val",
-						"agents.x-k8s.io/propagated-labels":      "custom-label",
-						"agents.x-k8s.io/propagated-annotations": "custom-annotation",
+						"custom-annotation":                          "anno-val",
+						"agents.x-k8s.io/propagated-labels":          "custom-label",
+						"agents.x-k8s.io/propagated-annotations":     "custom-annotation",
+						sandboxv1beta1.SandboxPodSpecHashAnnotation: wantSpecHash,
 					},
 					OwnerReferences: []metav1.OwnerReference{sandboxControllerRef(sandboxName)},
 				},
@@ -9990,4 +10151,186 @@ func TestExpiredSandboxAppliesPVCRetention(t *testing.T) {
 			}
 		})
 	}
+}
+
+func mustPodTemplateSpecHash(t *testing.T, spec *corev1.PodSpec) string {
+	t.Helper()
+	hash, err := podTemplateSpecHash(spec)
+	require.NoError(t, err)
+	return hash
+}
+
+func TestReconcilePodSpecStaleLifecycle(t *testing.T) {
+	v1Spec := corev1.PodSpec{
+		Containers: []corev1.Container{{Name: "agent", Image: "registry.example/agent:v1"}},
+	}
+	v2Spec := corev1.PodSpec{
+		Containers: []corev1.Container{{Name: "agent", Image: "registry.example/agent:v2"}},
+	}
+	sandbox := &sandboxv1beta1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "drift-sandbox",
+			Namespace:  "default",
+			UID:        sandboxUID,
+			Generation: 1,
+		},
+		Spec: sandboxv1beta1.SandboxSpec{
+			SandboxBlueprint: sandboxv1beta1.SandboxBlueprint{
+				PodTemplate: sandboxv1beta1.PodTemplate{Spec: v1Spec},
+			},
+			OperatingMode: sandboxv1beta1.SandboxOperatingModeRunning,
+		},
+	}
+
+	recorder := events.NewFakeRecorder(16)
+	r := &SandboxReconciler{
+		Client:   newFakeClient(sandbox),
+		Scheme:   Scheme,
+		Recorder: recorder,
+		Tracer:   asmetrics.NewNoOp(),
+	}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: sandbox.Name, Namespace: sandbox.Namespace}}
+
+	// 1. Cold create stamps SandboxPodSpecHashAnnotation and omits PodSpecStale.
+	_, err := r.Reconcile(t.Context(), req)
+	require.NoError(t, err)
+	require.Equal(t, "Normal SandboxPodCreated Created Pod \"drift-sandbox\"", drainEvent(t, recorder))
+	assertNoEvent(t, recorder)
+
+	livePod := &corev1.Pod{}
+	require.NoError(t, r.Get(t.Context(), req.NamespacedName, livePod))
+	require.Equal(t, mustPodTemplateSpecHash(t, &v1Spec), livePod.Annotations[sandboxv1beta1.SandboxPodSpecHashAnnotation])
+
+	liveSandbox := &sandboxv1beta1.Sandbox{}
+	require.NoError(t, r.Get(t.Context(), req.NamespacedName, liveSandbox))
+	require.Nil(t, meta.FindStatusCondition(liveSandbox.Status.Conditions, string(sandboxv1beta1.SandboxConditionPodSpecStale)))
+
+	// 2. Simulate kubelet readiness AND PodCacheTransform stripping pod.Spec, then
+	// edit podTemplate.metadata.labels (Generation 2). Metadata propagation must
+	// not trigger PodSpecStale even when cached pod.Spec has been stripped.
+	livePod.Status = corev1.PodStatus{
+		Phase:  corev1.PodRunning,
+		PodIPs: []corev1.PodIP{{IP: "10.244.0.9"}},
+		Conditions: []corev1.PodCondition{
+			{Type: corev1.PodScheduled, Status: corev1.ConditionTrue},
+			{Type: corev1.PodReady, Status: corev1.ConditionTrue},
+		},
+	}
+	require.NoError(t, r.Status().Update(t.Context(), livePod))
+	require.NoError(t, r.Get(t.Context(), req.NamespacedName, livePod))
+	livePod.Spec.NodeName = "node-1"
+	transformed, err := PodCacheTransform(livePod)
+	require.NoError(t, err)
+	require.NoError(t, r.Update(t.Context(), transformed.(*corev1.Pod)))
+
+	require.NoError(t, r.Get(t.Context(), req.NamespacedName, liveSandbox))
+	liveSandbox.Generation = 2
+	liveSandbox.Spec.PodTemplate.ObjectMeta.Labels = map[string]string{"env": "staging"}
+	require.NoError(t, r.Update(t.Context(), liveSandbox))
+
+	_, err = r.Reconcile(t.Context(), req)
+	require.NoError(t, err)
+	require.Equal(t, "Normal SandboxReady Sandbox is ready", drainEvent(t, recorder))
+	assertNoEvent(t, recorder)
+
+	require.NoError(t, r.Get(t.Context(), req.NamespacedName, liveSandbox))
+	require.Nil(t, meta.FindStatusCondition(liveSandbox.Status.Conditions, string(sandboxv1beta1.SandboxConditionPodSpecStale)))
+	ready := meta.FindStatusCondition(liveSandbox.Status.Conditions, string(sandboxv1beta1.SandboxConditionReady))
+	require.NotNil(t, ready)
+	require.Equal(t, metav1.ConditionTrue, ready.Status)
+	require.Equal(t, int64(2), ready.ObservedGeneration)
+
+	// 3. Edit podTemplate.spec (Generation 3) while Pod is running: Ready stays True,
+	// PodSpecStale becomes True with PodSpecChanged, and one Warning event is emitted.
+	liveSandbox.Generation = 3
+	liveSandbox.Spec.PodTemplate.Spec = v2Spec
+	require.NoError(t, r.Update(t.Context(), liveSandbox))
+
+	_, err = r.Reconcile(t.Context(), req)
+	require.NoError(t, err)
+	require.Equal(t,
+		"Warning PodSpecChanged Pod was created with an older podTemplate.spec; changes take effect when the Pod is next created",
+		drainEvent(t, recorder))
+	assertNoEvent(t, recorder)
+
+	require.NoError(t, r.Get(t.Context(), req.NamespacedName, liveSandbox))
+	staleCond := meta.FindStatusCondition(liveSandbox.Status.Conditions, string(sandboxv1beta1.SandboxConditionPodSpecStale))
+	require.NotNil(t, staleCond)
+	require.Equal(t, metav1.ConditionTrue, staleCond.Status)
+	require.Equal(t, sandboxv1beta1.SandboxReasonPodSpecChanged, staleCond.Reason)
+	require.Equal(t, int64(3), staleCond.ObservedGeneration)
+	ready = meta.FindStatusCondition(liveSandbox.Status.Conditions, string(sandboxv1beta1.SandboxConditionReady))
+	require.Equal(t, metav1.ConditionTrue, ready.Status)
+
+	// A repeat steady-state reconcile does not re-emit the Warning event.
+	_, err = r.Reconcile(t.Context(), req)
+	require.NoError(t, err)
+	assertNoEvent(t, recorder)
+
+	// 4. Suspend (Generation 4) deletes the Pod; PodSpecStale persists as False/PodSpecCurrent.
+	liveSandbox.Generation = 4
+	liveSandbox.Spec.OperatingMode = sandboxv1beta1.SandboxOperatingModeSuspended
+	require.NoError(t, r.Update(t.Context(), liveSandbox))
+
+	_, err = r.Reconcile(t.Context(), req)
+	require.NoError(t, err)
+	_ = drainEvent(t, recorder) // SandboxSuspended
+	_, err = r.Reconcile(t.Context(), req)
+	require.NoError(t, err)
+
+	require.NoError(t, r.Get(t.Context(), req.NamespacedName, liveSandbox))
+	staleCond = meta.FindStatusCondition(liveSandbox.Status.Conditions, string(sandboxv1beta1.SandboxConditionPodSpecStale))
+	require.NotNil(t, staleCond)
+	require.Equal(t, metav1.ConditionFalse, staleCond.Status)
+	require.Equal(t, sandboxv1beta1.SandboxReasonPodSpecCurrent, staleCond.Reason)
+	require.Equal(t, "Sandbox has no backing Pod", staleCond.Message)
+	require.Equal(t, int64(4), staleCond.ObservedGeneration)
+
+	// 5. Resume (Generation 5) creates a replacement Pod with v2Spec; PodSpecStale stays False/PodSpecCurrent.
+	liveSandbox.Generation = 5
+	liveSandbox.Spec.OperatingMode = sandboxv1beta1.SandboxOperatingModeRunning
+	require.NoError(t, r.Update(t.Context(), liveSandbox))
+
+	_, err = r.Reconcile(t.Context(), req)
+	require.NoError(t, err)
+	_ = drainEvent(t, recorder) // SandboxPodCreated
+
+	require.NoError(t, r.Get(t.Context(), req.NamespacedName, livePod))
+	require.Equal(t, mustPodTemplateSpecHash(t, &v2Spec), livePod.Annotations[sandboxv1beta1.SandboxPodSpecHashAnnotation])
+
+	require.NoError(t, r.Get(t.Context(), req.NamespacedName, liveSandbox))
+	staleCond = meta.FindStatusCondition(liveSandbox.Status.Conditions, string(sandboxv1beta1.SandboxConditionPodSpecStale))
+	require.NotNil(t, staleCond)
+	require.Equal(t, metav1.ConditionFalse, staleCond.Status)
+	require.Equal(t, sandboxv1beta1.SandboxReasonPodSpecCurrent, staleCond.Reason)
+	require.Equal(t, "Pod matches the current podTemplate.spec", staleCond.Message)
+	require.Equal(t, int64(5), staleCond.ObservedGeneration)
+
+	// 6. Expiry after drift marks PodSpecStale=False with reason SandboxExpired.
+	liveSandbox.Generation = 6
+	liveSandbox.Spec.PodTemplate.Spec = v1Spec
+	require.NoError(t, r.Update(t.Context(), liveSandbox))
+	_, err = r.Reconcile(t.Context(), req)
+	require.NoError(t, err)
+	_ = drainEvent(t, recorder) // PodSpecChanged
+
+	require.NoError(t, r.Get(t.Context(), req.NamespacedName, liveSandbox))
+	require.True(t, meta.IsStatusConditionTrue(liveSandbox.Status.Conditions, string(sandboxv1beta1.SandboxConditionPodSpecStale)))
+
+	liveSandbox.Generation = 7
+	past := metav1.NewTime(time.Now().Add(-time.Minute))
+	liveSandbox.Spec.ShutdownTime = &past
+	require.NoError(t, r.Update(t.Context(), liveSandbox))
+
+	_, err = r.Reconcile(t.Context(), req)
+	require.NoError(t, err)
+	_, err = r.Reconcile(t.Context(), req)
+	require.NoError(t, err)
+
+	require.NoError(t, r.Get(t.Context(), req.NamespacedName, liveSandbox))
+	staleCond = meta.FindStatusCondition(liveSandbox.Status.Conditions, string(sandboxv1beta1.SandboxConditionPodSpecStale))
+	require.NotNil(t, staleCond)
+	require.Equal(t, metav1.ConditionFalse, staleCond.Status)
+	require.Equal(t, sandboxv1beta1.SandboxReasonExpired, staleCond.Reason)
+	require.Equal(t, int64(7), staleCond.ObservedGeneration)
 }
